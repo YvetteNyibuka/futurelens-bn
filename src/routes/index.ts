@@ -5,9 +5,21 @@ import path from "path";
 import fs from "fs";
 import healthController from "../controllers/healthController";
 
+// Health Analytics Routes
+import healthIndicatorsRouter from "./healthIndicators";
+import analyticsRouter from "./analytics";
+import dataImportRouter from "./dataImport";
+import progressRouter from "./progress";
+
 const router = Router();
 
 router.get("/hello", healthController.hello);
+
+// Health Analytics API Routes
+router.use("/health-indicators", healthIndicatorsRouter);
+router.use("/analytics", analyticsRouter);
+router.use("/data-import", dataImportRouter);
+router.use("/progress", progressRouter);
 
 // Example upload route (multipart form field name: file)
 router.post(

@@ -1,0 +1,338 @@
+import {
+  HealthIndicator,
+  Demographics,
+} from "../models";
+
+export class HealthAnalyticsService {
+  /**
+   * Calculate health facility coverage per population
+   */
+  static async calculateFacilityCoverage(province?: string, district?: string) {
+    const matchQuery: any = {};
+    if (province) matchQuery["location.province"] = province;
+    if (district) matchQuery["location.district"] = district;
+
+    const [facilities, demographics] = await Promise.all([
+      HealthFacility.find(matchQuery),
+      Demographics.findOne({
+        "location.level": district
+          ? "district"
+          : province
+          ? "provincial"
+          : "national",
+        ...(province && { "location.province": province }),
+        ...(district && { "location.district": district }),
+      }),
+    ]);
+
+    const population = demographics?.population.total || 0;
+    const facilitiesPerCapita =
+      population > 0 ? (facilities.length / population) * 100000 : 0;
+
+    return {
+      totalFacilities: facilities.length,
+      population,
+      facilitiesPerCapita: Math.round(facilitiesPerCapita * 100) / 100,
+      facilitiesByType: facilities.reduce((acc: any, facility) => {
+        acc[facility.type] = (acc[facility.type] || 0) + 1;
+        return acc;
+      }, {}),
+    };
+  }
+
+  /**
+   * Predict disease outbreak risk based on historical data
+   */
+  static async predictOutbreakRisk(province?: string, district?: string) {
+    const matchQuery: any = {};
+    if (province) matchQuery["location.province"] = province;
+    if (district) matchQuery["location.district"] = district;
+
+    // Get historical outbreak data for the last 3 years
+    const threeYearsAgo = new Date();
+    threeYearsAgo.setFullYear(threeYearsAgo.getFullYear() - 3);
+
+    const historicalOutbreaks = await DiseaseOutbreak.find({
+      ...matchQuery,
+      "timeline.firstReportedDate": { $gte: threeYearsAgo },
+    });
+
+    // Calculate risk scores
+    const diseaseFrequency: any = {};
+    const seasonalPattern: any = {};
+
+    historicalOutbreaks.forEach((outbreak) => {
+      const disease = outbreak.diseaseName;
+      const month = outbreak.timeline.firstReportedDate.getMonth();
+
+      diseaseFrequency[disease] = (diseaseFrequency[disease] || 0) + 1;
+
+      if (!seasonalPattern[month]) seasonalPattern[month] = {};
+      seasonalPattern[month][disease] =
+        (seasonalPattern[month][disease] || 0) + 1;
+    });
+
+    // Calculate current month risk
+    const currentMonth = new Date().getMonth();
+    const currentRisks = seasonalPattern[currentMonth] || {};
+
+    return {
+      totalHistoricalOutbreaks: historicalOutbreaks.length,
+      diseaseFrequency,
+      seasonalRisks: currentRisks,
+      highRiskDiseases: Object.entries(diseaseFrequency)
+        .sort(([, a], [, b]) => (b as number) - (a as number))
+        .slice(0, 5),
+    };
+  }
+
+  /**
+   * Generate health trend analysis
+   */
+  static async generateTrendAnalysis(indicatorName: string, years: number = 5) {
+    const startYear = new Date().getFullYear() - years;
+
+    const trends = await HealthIndicator.find({
+      indicatorName,
+      "timeframe.year": { $gte: startYear },
+    }).sort({
+      "timeframe.year": 1,
+      "timeframe.quarter": 1,
+      "timeframe.month": 1,
+    });
+
+    const yearlyData: any = {};
+    trends.forEach((indicator) => {
+      const year = indicator.timeframe.year;
+      if (!yearlyData[year]) {
+        yearlyData[year] = [];
+      }
+      yearlyData[year].push(indicator.value);
+    });
+
+    // Calculate yearly averages and growth rates
+    const analysis = Object.keys(yearlyData).map((year) => {
+      const values = yearlyData[year];
+      const average =
+        values.reduce((a: number, b: number) => a + b, 0) / values.length;
+      return {
+        year: parseInt(year),
+        average: Math.round(average * 100) / 100,
+        min: Math.min(...values),
+        max: Math.max(...values),
+        dataPoints: values.length,
+      };
+    });
+
+    // Calculate overall trend
+    const firstYear = analysis[0];
+    const lastYear = analysis[analysis.length - 1];
+    const overallTrend =
+      firstYear && lastYear
+        ? ((lastYear.average - firstYear.average) / firstYear.average) * 100
+        : 0;
+
+    return {
+      indicator: indicatorName,
+      analysis,
+      overallTrendPercentage: Math.round(overallTrend * 100) / 100,
+      trend:
+        overallTrend > 5
+          ? "improving"
+          : overallTrend < -5
+          ? "declining"
+          : "stable",
+    };
+  }
+
+  /**
+   * Calculate health score for a region
+   */
+  static async calculateHealthScore(province?: string, district?: string) {
+    const matchQuery: any = {
+      "timeframe.year": new Date().getFullYear(),
+    };
+    if (province) matchQuery["location.province"] = province;
+    if (district) matchQuery["location.district"] = district;
+
+    const indicators = await HealthIndicator.find(matchQuery);
+
+    // Define indicator weights and scoring
+    const indicatorWeights: any = {
+      "Infant Mortality Rate": { weight: 0.2, inverse: true }, // Lower is better
+      "Maternal Mortality Rate": { weight: 0.2, inverse: true },
+      "Life Expectancy": { weight: 0.15, inverse: false }, // Higher is better
+      "HIV Prevalence": { weight: 0.15, inverse: true },
+      "Health Insurance Coverage": { weight: 0.1, inverse: false },
+      "Access to Healthcare": { weight: 0.1, inverse: false },
+      "Malnutrition Prevalence": { weight: 0.1, inverse: true },
+    };
+
+    let totalScore = 0;
+    let totalWeight = 0;
+    const scoreBreakdown: any = {};
+
+    indicators.forEach((indicator) => {
+      const config = indicatorWeights[indicator.indicatorName];
+      if (config) {
+        // Normalize score (0-100)
+        let score = indicator.value;
+        if (indicator.targetValue) {
+          score = config.inverse
+            ? Math.max(0, 100 - (indicator.value / indicator.targetValue) * 100)
+            : Math.min(100, (indicator.value / indicator.targetValue) * 100);
+        }
+
+        const weightedScore = score * config.weight;
+        totalScore += weightedScore;
+        totalWeight += config.weight;
+
+        scoreBreakdown[indicator.indicatorName] = {
+          rawValue: indicator.value,
+          score: Math.round(score * 100) / 100,
+          weight: config.weight,
+          contribution: Math.round(weightedScore * 100) / 100,
+        };
+      }
+    });
+
+    const finalScore = totalWeight > 0 ? totalScore / totalWeight : 0;
+
+    return {
+      healthScore: Math.round(finalScore * 100) / 100,
+      scoreBreakdown,
+      indicatorsUsed: Object.keys(scoreBreakdown).length,
+      scoreCategory:
+        finalScore >= 80
+          ? "Excellent"
+          : finalScore >= 60
+          ? "Good"
+          : finalScore >= 40
+          ? "Fair"
+          : "Poor",
+    };
+  }
+
+  /**
+   * Generate early warning alerts
+   */
+  static async generateEarlyWarningAlerts() {
+    const alerts: Array<{
+      type: string;
+      severity: string;
+      message: string;
+      details: any;
+    }> = [];
+
+    // Check for disease outbreak patterns
+    const recentOutbreaks = await DiseaseOutbreak.find({
+      "timeline.firstReportedDate": {
+        $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000), // Last 30 days
+      },
+      status: { $in: ["suspected", "confirmed"] },
+    });
+
+    // Alert for unusual disease activity
+    if (recentOutbreaks.length > 5) {
+      alerts.push({
+        type: "disease_outbreak",
+        severity: "high",
+        message: `${recentOutbreaks.length} disease outbreaks reported in the last 30 days`,
+        details: recentOutbreaks.map((o) => ({
+          disease: o.diseaseName,
+          location: `${o.location.district}, ${o.location.province}`,
+          cases: o.epidemiology.confirmedCases + o.epidemiology.suspectedCases,
+        })),
+      });
+    }
+
+    // Check for health indicator deterioration
+    const currentYear = new Date().getFullYear();
+    const lastYear = currentYear - 1;
+
+    const criticalIndicators = [
+      "Infant Mortality Rate",
+      "Maternal Mortality Rate",
+    ];
+
+    for (const indicatorName of criticalIndicators) {
+      const [current, previous] = await Promise.all([
+        HealthIndicator.findOne({
+          indicatorName,
+          "timeframe.year": currentYear,
+          "location.level": "national",
+        }),
+        HealthIndicator.findOne({
+          indicatorName,
+          "timeframe.year": lastYear,
+          "location.level": "national",
+        }),
+      ]);
+
+      if (current && previous && current.value > previous.value) {
+        const increase =
+          ((current.value - previous.value) / previous.value) * 100;
+        if (increase > 10) {
+          alerts.push({
+            type: "indicator_deterioration",
+            severity: "medium",
+            message: `${indicatorName} increased by ${Math.round(
+              increase
+            )}% from last year`,
+            details: {
+              indicator: indicatorName,
+              currentValue: current.value,
+              previousValue: previous.value,
+              increase: Math.round(increase * 100) / 100,
+            },
+          });
+        }
+      }
+    }
+
+    return alerts;
+  }
+
+  /**
+   * Generate geographical health insights
+   */
+  static async generateGeographicalInsights() {
+    const provinces = [
+      "Northern Province",
+      "Southern Province",
+      "Eastern Province",
+      "Western Province",
+      "Kigali City",
+    ];
+
+    const insights = await Promise.all(
+      provinces.map(async (province) => {
+        const [healthScore, facilityCoverage, outbreakRisk] = await Promise.all(
+          [
+            this.calculateHealthScore(province),
+            this.calculateFacilityCoverage(province),
+            this.predictOutbreakRisk(province),
+          ]
+        );
+
+        return {
+          province,
+          healthScore: healthScore.healthScore,
+          scoreCategory: healthScore.scoreCategory,
+          facilitiesPerCapita: facilityCoverage.facilitiesPerCapita,
+          totalOutbreaks: outbreakRisk.totalHistoricalOutbreaks,
+          riskLevel:
+            outbreakRisk.totalHistoricalOutbreaks > 10
+              ? "High"
+              : outbreakRisk.totalHistoricalOutbreaks > 5
+              ? "Medium"
+              : "Low",
+        };
+      })
+    );
+
+    return insights.sort((a, b) => b.healthScore - a.healthScore);
+  }
+}
+
+export default HealthAnalyticsService;
